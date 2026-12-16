@@ -1,3 +1,4 @@
+import warnings
 from typing import ClassVar, cast
 
 import torch
@@ -112,6 +113,13 @@ class DFlash2DraftModel(DFlashDraftModel):
             selector_rank=kwargs.get("selector_rank", 256),
             selector_top_k=kwargs.get("selector_top_k", 16),
         )
+        if config.uses_hybrid_backbone:
+            warnings.warn(
+                "Hybrid DFlash2 options (DFlare, ShortConv, conv_kernel_size=0, or "
+                "Block-Routed MoE) export architectures=['DFlash2HybridDraftModel'] "
+                "and require companion vLLM hybrid DFlash2 loader support for serving.",
+                stacklevel=2,
+            )
         model = cls(config=config)
         model.load_vocab_mappings(t2d, d2t)
         model.load_verifier_weights()

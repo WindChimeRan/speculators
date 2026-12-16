@@ -27,7 +27,7 @@ https://github.com/z-lab/dflash/blob/07ebd93db9f472af339b644bb70221ad8428328a/df
 
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 from torch import nn
@@ -351,9 +351,13 @@ class BlockRoutedMoEMLP(nn.Module):
             1, topk_ids, topk_weights
         )
         output = torch.zeros_like(blocks)
-        for expert_idx, expert in enumerate(self.experts):
+        for expert_idx, raw_expert in enumerate(self.experts):
+            expert = cast("Qwen3MLP", raw_expert)
             weight = sparse_weights[:, expert_idx].to(blocks.dtype)[:, None, None]
-            output = output + expert(blocks) * weight
+            # Scale the bias-free SwiGLU activation before down_proj so autograd
+            # retains [M, Q, I_e] rather than [M, Q, D] per expert.
+            inter = expert.act_fn(expert.gate_proj(blocks)) * expert.up_proj(blocks)
+            output = output + expert.down_proj(inter * weight)
         if self.shared_expert is not None:
             output = output + self.shared_expert(blocks)
         return output.reshape_as(hidden_states), router_probs, topk_ids
@@ -387,7 +391,7 @@ def compute_moe_load_balancing_loss(
             denom * top_k
         )
         layer_loss = num_experts * (expert_frac * mean_prob).sum()
-        total_loss = total_loss + layer_loss * has_valid + 0.0 * router_probs.sum()
+        total_loss = total_loss + layer_loss * has_valid
 
     return total_loss / len(moe_routing)
 
@@ -489,8 +493,10 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         use_cache: bool | None = False,
         cache_position: torch.LongTensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        return_routing: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | tuple[torch.Tensor, MoERoutingStats | None]:
         assert hidden_states is not None  # noqa: S101
         if self.context_mixer is not None:
             assert target_hidden is not None  # noqa: S101
@@ -526,16 +532,17 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         mlp_output_kernel: torch.Tensor | None = None
         if self.mlp_conv is not None:
             hidden_states, mlp_output_kernel = self.mlp_conv.prepare(hidden_states)
+
+        routing: MoERoutingStats | None = None
         if isinstance(self.mlp, BlockRoutedMoEMLP):
             hidden_states, router_probs, topk_ids = self.mlp(hidden_states)
-            if self.mlp_conv is not None and mlp_output_kernel is not None:
-                hidden_states = self.mlp_conv.finish(hidden_states, mlp_output_kernel)
-            return residual + hidden_states, router_probs, topk_ids
-
-        hidden_states = self.mlp(hidden_states)
+            routing = (router_probs, topk_ids)
+        else:
+            hidden_states = self.mlp(hidden_states)
         if self.mlp_conv is not None and mlp_output_kernel is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_output_kernel)
-        return residual + hidden_states
+        output = residual + hidden_states
+        return (output, routing) if return_routing else output
 
 
 class LFM3ShortConvDFlash2DecoderLayer(GradientCheckpointingLayer):
@@ -602,8 +609,10 @@ class LFM3ShortConvDFlash2DecoderLayer(GradientCheckpointingLayer):
         use_cache: bool | None = False,  # noqa: ARG002
         cache_position: torch.LongTensor | None = None,  # noqa: ARG002
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,  # noqa: ARG002
+        *,
+        return_routing: bool = False,
         **_kwargs: Unpack[FlashAttentionKwargs],
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | tuple[torch.Tensor, MoERoutingStats | None]:
         assert hidden_states is not None  # noqa: S101
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -615,16 +624,17 @@ class LFM3ShortConvDFlash2DecoderLayer(GradientCheckpointingLayer):
         mlp_output_kernel: torch.Tensor | None = None
         if self.mlp_conv is not None:
             hidden_states, mlp_output_kernel = self.mlp_conv.prepare(hidden_states)
+
+        routing: MoERoutingStats | None = None
         if isinstance(self.mlp, BlockRoutedMoEMLP):
             hidden_states, router_probs, topk_ids = self.mlp(hidden_states)
-            if self.mlp_conv is not None and mlp_output_kernel is not None:
-                hidden_states = self.mlp_conv.finish(hidden_states, mlp_output_kernel)
-            return residual + hidden_states, router_probs, topk_ids
-
-        hidden_states = self.mlp(hidden_states)
+            routing = (router_probs, topk_ids)
+        else:
+            hidden_states = self.mlp(hidden_states)
         if self.mlp_conv is not None and mlp_output_kernel is not None:
             hidden_states = self.mlp_conv.finish(hidden_states, mlp_output_kernel)
-        return residual + hidden_states
+        output = residual + hidden_states
+        return (output, routing) if return_routing else output
 
 
 class CandidateSelector(nn.Module):

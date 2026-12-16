@@ -162,6 +162,23 @@ def test_block_routed_moe_isolates_blocks_and_propagates_router_gradients(top_k:
     assert router_probs.shape == (3, 4)
     assert topk_ids.shape == (3, top_k)
 
+    # Explicit post-down_proj weighted sum reference (verifies pre-down_proj scaling).
+    blocks = hidden.detach().view(3, 4, 16)
+    topk_probs, _ = torch.topk(router_probs.detach(), top_k, dim=-1)
+    topk_w = (
+        topk_probs / topk_probs.sum(dim=-1, keepdim=True) if top_k > 1 else topk_probs
+    )
+    ref = torch.zeros_like(blocks)
+    for blk_idx in range(3):
+        for slot_idx in range(top_k):
+            exp_id = int(topk_ids[blk_idx, slot_idx].item())
+            ref[blk_idx] += topk_w[blk_idx, slot_idx] * moe.experts[exp_id](
+                blocks[blk_idx]
+            )
+    assert moe.shared_expert is not None
+    ref = ref + moe.shared_expert(blocks)
+    torch.testing.assert_close(out, ref.view_as(out), rtol=1e-5, atol=1e-5)
+
     # Perturbing block 0 (even flipping its routed expert) must not affect block 1 or 2.
     perturbed = hidden.detach().clone()
     perturbed[:, :4] = -10.0 * perturbed[:, :4] + 7.0
@@ -266,6 +283,8 @@ def test_hybrid_checkpoint_and_config_round_trip(tmp_path):
     model.save_pretrained(tmp_path)
     loaded_cfg = SpeculatorModelConfig.from_pretrained(tmp_path)
     assert isinstance(loaded_cfg, DFlash2SpeculatorConfig)
+    assert loaded_cfg.uses_hybrid_backbone is True
+    assert loaded_cfg.architectures == ["DFlash2HybridDraftModel"]
     assert loaded_cfg.context_fusion == "dflare"
     assert loaded_cfg.short_conv_layer_indices == [1, 2]
     assert loaded_cfg.short_conv_kernel_size == 7
@@ -431,3 +450,40 @@ def test_cli_resolves_hybrid_dflash2_flags():
     train_kw, val_kw = DFlash2DraftModel.get_trainer_kwargs(**flat)
     assert train_kw["moe_aux_loss_alpha"] == pytest.approx(0.02)
     assert val_kw["moe_aux_loss_alpha"] == pytest.approx(0.02)
+
+
+def test_short_conv_with_fc_delegates_to_parent_backbone_and_keeps_stock_arch_check():
+    stock_cfg = _hybrid_config(
+        conv_kernel_size=2,
+        context_fusion="fc",
+        short_conv_layer_indices=[],
+        moe_num_experts=0,
+        moe_expert_intermediate_size=None,
+        moe_shared_intermediate_size=0,
+    )
+    assert stock_cfg.uses_hybrid_backbone is False
+    assert stock_cfg.architectures == ["DFlash2DraftModel"]
+
+    fc_shortconv_cfg = _hybrid_config(
+        conv_kernel_size=0,
+        context_fusion="fc",
+        short_conv_layer_indices=[1, 2],
+        moe_num_experts=0,
+        moe_expert_intermediate_size=None,
+        moe_shared_intermediate_size=0,
+    )
+    assert fc_shortconv_cfg.uses_hybrid_backbone is True
+    assert fc_shortconv_cfg.architectures == ["DFlash2HybridDraftModel"]
+
+    model = DFlash2DraftModel(fc_shortconv_cfg)
+    _init_nan_params(model)
+    inputs, _ = model.prepare_backbone_inputs(
+        torch.randn(1, 16, 96),
+        torch.randint(0, 64, (1, 16)),
+        torch.ones(1, 16),
+        torch.zeros(1, 16, dtype=torch.long),
+        max_anchors=2,
+    )
+    out = model.backbone(*inputs, aux_outputs=("projected_context",))
+    assert out.hidden.shape == (1, 8, 32)
+    assert out.aux["projected_context"].shape == (1, 16, 32)

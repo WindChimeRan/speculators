@@ -127,14 +127,24 @@ All drafter trunk numbers below are **Cold-L2 one-shot CUDA-graph medians** on N
 | **`inkling2_moe_block_e16k2`** (`5L Block-MoE`)                               |       272.9M |           **160.4 MB** |            75 |                96.3 us |      **1,019.9** |      **1,657.0** |           3,523.5 | **`2.72x` / `1.20x`**              |
 | **`hybrid_lfm3_dflare_blockmoe`** (`5L DFlare + SWA/BiShortConv + Block-MoE`) |       266.6M |           **202.9 MB** |            67 |            **27.6 us** |      **1,032.2** |      **1,711.3** |       **2,378.1** | **`2.69x` / `1.78x`**              |
 
-### 3.2 Scaling Across Small-Model Widths (`D = 1024` ~0.8B and `D = 2560` ~4B)
+### 3.2 Scaling Across Model Widths (`D = 1024` ~0.8B up to `D = 5120` ~27B)
 
-| Width & Depth                                  | `qwen3_swa_stock` (`B=1` / `B=16`) | `hybrid_lfm3_dflare_dense` (`B=1` / `B=16`) | `hybrid_lfm3_dflare_blockmoe` (`B=1` / `B=16`) |
-| ---------------------------------------------- | ---------------------------------: | ------------------------------------------: | ---------------------------------------------: |
-| **`D = 1024, 3L`** (~50M params, ~0.8B target) |                 642.2 / 1,242.1 us |      **425.0 / 575.0 us (`1.51x / 2.16x`)** |         **260.2 / 582.7 us (`2.47x / 2.13x`)** |
-| **`D = 1024, 5L`** (~80M params, ~0.8B target) |               1,040.5 / 2,014.9 us |      **681.1 / 901.1 us (`1.53x / 2.24x`)** |         **407.6 / 923.6 us (`2.55x / 2.18x`)** |
-| **`D = 2560, 3L`** (~295M params, ~4B target)  |               3,099.0 / 4,074.7 us |  **2,545.6 / 3,171.3 us (`1.22x / 1.28x`)** |       **964.6 / 2,983.0 us (`3.21x / 1.37x`)** |
-| **`D = 2560, 5L`** (~475M params, ~4B target)  |               4,898.8 / 6,782.1 us |  **4,362.0 / 5,148.1 us (`1.12x / 1.32x`)** |     **1,587.3 / 4,702.2 us (`3.09x / 1.44x`)** |
+| Width & Depth                              | `qwen3_swa_stock` (`B=1` / `B=4` or `16`) | `hybrid_lfm3_dflare_dense` (`B=1` / `B=4` or `16`) |        `inkling2_moe_block` (`B=1` / `B=4`) |       `hybrid_lfm3_dflare_blockmoe` (`B=1` / `B=4` or `16`) |
+| ------------------------------------------ | ----------------------------------------: | -------------------------------------------------: | ------------------------------------------: | ----------------------------------------------------------: |
+| **`D = 1024, 3L`** (~50M, ~0.8B)           |               642.2 / 1,242.1 us (`B=16`) |             **425.0 / 575.0 us (`1.51x / 2.16x`)** |                                           — |                      **260.2 / 582.7 us (`2.47x / 2.13x`)** |
+| **`D = 1024, 5L`** (~80M, ~0.8B)           |             1,040.5 / 2,014.9 us (`B=16`) |             **681.1 / 901.1 us (`1.53x / 2.24x`)** |                                           — |                      **407.6 / 923.6 us (`2.55x / 2.18x`)** |
+| **`D = 2560, 3L`** (~295M, ~4B)            |             3,099.0 / 4,074.7 us (`B=16`) |         **2,545.6 / 3,171.3 us (`1.22x / 1.28x`)** |                   914.0 us (`3.39x`, `B=1`) |                    **964.6 / 2,983.0 us (`3.21x / 1.37x`)** |
+| **`D = 2560, 5L`** (~475M, ~4B)            |             4,898.8 / 6,782.1 us (`B=16`) |         **4,362.0 / 5,148.1 us (`1.12x / 1.32x`)** |                                           — |                  **1,587.3 / 4,702.2 us (`3.09x / 1.44x`)** |
+| **`D = 4096, 3L`** (~630M, `Qwen3-8B`)     |              6,969.4 / 7,707.6 us (`B=4`) |             6,082.5 / 6,374.3 us (`1.15x / 1.21x`) |  **2,458.8 / 4,026.3 us (`2.83x / 1.91x`)** | **2,509.6 / 3,721.4 us (`2.07x` @ `B=4`, `2.78x` @ `B=1`)** |
+| **`D = 4096, 5L`** (~1.04B, `Qwen3-8B`)    |            11,931.5 / 13,364.4 us (`B=4`) |           11,055.3 / 11,556.9 us (`1.08x / 1.16x`) |  **3,952.8 / 6,702.9 us (`3.02x / 1.99x`)** |                  **4,290.0 / 6,268.0 us (`2.78x / 2.13x`)** |
+| **`D = 5120, 3L`** (~980M, `Qwen3.8-27B`)  |            11,341.7 / 12,878.8 us (`B=4`) |           10,305.6 / 11,137.0 us (`1.10x / 1.16x`) |  **3,362.8 / 5,887.9 us (`3.37x / 2.19x`)** |                  **3,631.0 / 5,772.4 us (`3.12x / 2.23x`)** |
+| **`D = 5120, 5L`** (~1.62B, `Qwen3.8-27B`) |            17,362.3 / 19,535.8 us (`B=4`) |           16,442.8 / 17,483.7 us (`1.06x / 1.12x`) | **5,494.6 / 10,886.1 us (`3.16x / 1.79x`)** |                 **6,156.6 / 10,600.4 us (`2.82x / 1.84x`)** |
+
+**Amdahl's Law & EAL-Tolerance Note:**
+
+- On *unquantized BF16* `Qwen3-1.7B` (`21.0 ms` verify + `2.4 ms` BF16 152K `lm_head`), saving `1.1 ms` on the 3L trunk is only **`~4.3%` of total step time**, so any lever that drops EAL by `> 4%` loses net throughput.
+- On **quantized targets (`NVFP4` / `FP8` / `AWQ`)** or small-active MoEs (`Inkling-2-Mini` `27.9 ms` verify, `Qwen3-8B-NVFP4` `~24 ms` verify saving `7.6 ms` at 5L, `Qwen3.8-27B-NVFP4` `~70 ms` verify saving `11.2 ms` at 5L), the trunk savings represent **`10%-22%` of total step time**.
+- Crucially, at `B = 1`, **`inkling2_moe_block` (`L x SWA-1024 + Block-MoE`, keeping verifier cross-attention on every layer)** matches or slightly beats `hybrid_lfm3_dflare_blockmoe` (`612 vs. 625 us` at `D=2048`, `3,953 vs. 4,290 us` at `D=4096 5L`) while avoiding the EAL risk of `ShortConv` layers not reading `target_hidden`. Always ablate **one lever at a time** on B300 before combining them.
 
 ### 3.3 Key Hardware Ablations on GB10
 
@@ -161,31 +171,33 @@ All drafter trunk numbers below are **Cold-L2 one-shot CUDA-graph medians** on N
 
 ______________________________________________________________________
 
-## 4. B300 Training Guide and Checkpoint Contract
+## 4. B300 Ablation Matrix and Checkpoint Contract
 
-### 4.1 Recommended Training Recipes for B300
+### 4.1 Recommended 1-Lever-at-a-Time B300 Ablation Matrix
 
-#### Recipe A (Recommended Primary): 3-Layer LFM3 x Inkling-2 Hybrid (`DFlare + [SWA-256, ShortConv-7, ShortConv-7] + 1 Shared + Block-Routed MoE`)
+Because `speculators` logs realized greedy `CandidateSelector` accepted length (`eal`) on held-out validation batches directly during training, validate each architectural lever **independently** against a matched stock DFlash2 baseline (identical data, seed, steps, and LR) and retain only levers whose relative EAL delta is smaller than their GB10 step-time savings:
 
-Iso-parameter (`~168M` trunk at `D = 2048`, `I_verifier = 6144`: `1` shared expert `I_shared = 384` + `E = 15` block-routed experts `I_e = 384` with `top_k = 1`, or `I_shared = 384` + `E = 16, I_e = 360, top_k = 2`):
+| Run        | Lever Under Test                 | Diff vs. Run 0 CLI Flags                                                                                     | Why This Order                                                                                                                               |
+| ---------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Run 0**  | **Stock DFlash2 Baseline**       | `--num-layers 3 --sliding-window 1024 --conv-kernel-size 2 --context-fusion fc --moe-num-experts 0`          | Ground-truth validation `eal` reference                                                                                                      |
+| **Run 1a** | **Block-MoE Only (Iso-Param)**   | `+ --moe-num-experts 16 --moe-top-k 2 --moe-expert-intermediate-size 360 --moe-shared-intermediate-size 384` | Keeps `fc` + `SWA-1024` verifier K/V on **every** layer while capturing `~2.8x` GB10 trunk speedup                                           |
+| **Run 1b** | **Block-MoE Only (2x Capacity)** | `+ --moe-num-experts 16 --moe-top-k 2 --moe-expert-intermediate-size 768 --moe-shared-intermediate-size 768` | GB10 has 128 GB RAM; `2x` total capacity still streams `2.7x` fewer FFN bytes than dense (`~2.0x` faster trunk) and can boost `eal`          |
+| **Run 2**  | **`DFlare` Context Only**        | `+ --context-fusion dflare`                                                                                  | Measures exact `eal` cost of replacing channel-mixing `fc` with per-layer scalar mixing (`0.19 ms` saved at `D=2048`, `~1.0 ms` at `D=5120`) |
+| **Run 3**  | **`ShortConv` Hybrid Only**      | `+ --sliding-window 256 --short-conv-layer-indices 1 2 --conv-kernel-size 0`                                 | Measures `eal` impact of restricting verifier K/V attention to Layer 0 (`B >= 8` / `32K` optimization)                                       |
+| **Run 4**  | **Combined Winning Levers**      | Combine only levers from Runs 1-3 that meet the EAL threshold                                                | Final checkpoint candidate for companion vLLM GB10 serving                                                                                   |
+
+#### Baseline Template Command (Run 0 -> Add One Row's Flags Above)
 
 ```bash
 torchrun --standalone --nproc_per_node=8 -m speculators.train \
   --verifier-name-or-path Qwen/Qwen3-1.7B \
   --speculator-type dflash2 \
   --data-path ./data/qwen3_1p7b_regen \
-  --save-path ./checkpoints/qwen3_1p7b_dflash2_hybrid_3l \
+  --save-path ./checkpoints/qwen3_1p7b_dflash2_run0_baseline \
   --num-layers 3 \
-  --sliding-window 256 \
-  --short-conv-layer-indices 1 2 \
-  --short-conv-kernel-size 7 \
-  --conv-kernel-size 0 \
-  --context-fusion dflare \
-  --moe-num-experts 16 \
-  --moe-top-k 2 \
-  --moe-expert-intermediate-size 360 \
-  --moe-shared-intermediate-size 384 \
-  --moe-aux-loss-alpha 0.01 \
+  --sliding-window 1024 \
+  --conv-kernel-size 2 \
+  --context-fusion fc \
   --block-size 8 \
   --max-anchors 3072 \
   --total-seq-len 8192 \
@@ -196,17 +208,11 @@ torchrun --standalone --nproc_per_node=8 -m speculators.train \
   --epochs 10
 ```
 
-*(For `Qwen3-4B` / `D = 2560, I = 9728`, set `--moe-expert-intermediate-size 576 --moe-shared-intermediate-size 512`; for a 5-layer drafter, set `--num-layers 5 --short-conv-layer-indices 1 3 4`.)*
+*(For `Qwen3-4B` / `D = 2560, I = 9728`, iso-param Run 1a uses `--moe-expert-intermediate-size 576 --moe-shared-intermediate-size 512`; for `Qwen3-8B` / `D = 4096, I = 12288`, `--moe-expert-intermediate-size 720 --moe-shared-intermediate-size 768`; for `Qwen3.8-27B` / `D = 5120, I = 17408`, `--moe-expert-intermediate-size 1024 --moe-shared-intermediate-size 1024` with `--block-size 8` for ReplaySSM compatibility.)*
 
-#### Recipe B (Max `B=1` Throughput Ablation): Pure Block-Routed MoE (`DFlare + 3x SWA-256 + Block-MoE`)
+### 4.2 Exported Checkpoint Weight Contract (`model.safetensors` & `config.json`)
 
-Omit `--short-conv-layer-indices` (`--num-layers 3 --sliding-window 256 --conv-kernel-size 0 --context-fusion dflare --moe-num-experts 16 --moe-top-k 2 --moe-expert-intermediate-size 360 --moe-shared-intermediate-size 384`).
-
-#### Recipe C (Zero-MoE Dense Control): `LFM3 + DFlare Dense`
-
-Omit all `--moe-*` flags (`--num-layers 3 --sliding-window 256 --short-conv-layer-indices 1 2 --short-conv-kernel-size 7 --conv-kernel-size 0 --context-fusion dflare`).
-
-### 4.2 Exported Checkpoint Weight Contract (`model.safetensors`)
+When any non-default hybrid option is active (`uses_hybrid_backbone == True`), `DFlash2SpeculatorConfig` exports `"architectures": ["DFlash2HybridDraftModel"]` (while keeping `"speculators_model_type": "dflash2"` for seamless `speculators --from-pretrained` reload) so stock vLLM 0.34 fails fast with a clear unsupported-architecture message rather than attempting a mismatched `DFlash2DraftModel` weight load. Stock configs keep `"architectures": ["DFlash2DraftModel"]`.
 
 `DFlash2DraftModel.save_pretrained` strips the internal `backbone.` prefix so checkpoints export flat decoder layer keys:
 

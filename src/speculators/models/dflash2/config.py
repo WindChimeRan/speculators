@@ -94,33 +94,46 @@ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
         description="Number of unary candidates reranked during inference.",
     )
 
+    @property
+    def uses_hybrid_backbone(self) -> bool:
+        """Whether any non-default hybrid DFlash2 backbone option is active."""
+        return bool(
+            self.context_fusion != "fc"
+            or self.short_conv_layer_indices
+            or self.conv_kernel_size == 0
+            or self.moe_num_experts > 0
+        )
+
+    @model_validator(mode="after")
+    def _validate_short_conv_layers(self) -> "DFlash2SpeculatorConfig":
+        if not self.short_conv_layer_indices:
+            return self
+        num_layers = self.transformer_layer_config.num_hidden_layers
+        if len(set(self.short_conv_layer_indices)) != len(
+            self.short_conv_layer_indices
+        ):
+            raise ValueError(
+                "short_conv_layer_indices must not contain duplicate layer ids, "
+                f"got {self.short_conv_layer_indices}."
+            )
+        if 0 in self.short_conv_layer_indices:
+            raise ValueError(
+                "Layer 0 cannot be in short_conv_layer_indices: DFlash2 query "
+                "blocks start as [anchor, MASK, ...] and require an attention "
+                "layer at index 0 to inject verifier context K/V."
+            )
+        invalid = [
+            idx for idx in self.short_conv_layer_indices if idx < 0 or idx >= num_layers
+        ]
+        if invalid:
+            raise ValueError(
+                "short_conv_layer_indices must be in [1, num_hidden_layers) "
+                f"(num_hidden_layers={num_layers}), got {invalid}."
+            )
+        return self
+
     @model_validator(mode="after")
     def _validate_hybrid_drafter_options(self) -> "DFlash2SpeculatorConfig":
-        num_layers = self.transformer_layer_config.num_hidden_layers
-        if self.short_conv_layer_indices:
-            if len(set(self.short_conv_layer_indices)) != len(
-                self.short_conv_layer_indices
-            ):
-                raise ValueError(
-                    "short_conv_layer_indices must not contain duplicate layer ids, "
-                    f"got {self.short_conv_layer_indices}."
-                )
-            if 0 in self.short_conv_layer_indices:
-                raise ValueError(
-                    "Layer 0 cannot be in short_conv_layer_indices: DFlash2 query "
-                    "blocks start as [anchor, MASK, ...] and require an attention "
-                    "layer at index 0 to inject verifier context K/V."
-                )
-            invalid = [
-                idx
-                for idx in self.short_conv_layer_indices
-                if idx < 0 or idx >= num_layers
-            ]
-            if invalid:
-                raise ValueError(
-                    "short_conv_layer_indices must be in [1, num_hidden_layers) "
-                    f"(num_hidden_layers={num_layers}), got {invalid}."
-                )
 
         if (
             self.context_fusion == "dflare"
@@ -148,5 +161,10 @@ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
                 raise ValueError(
                     "moe_shared_intermediate_size requires moe_num_experts > 0."
                 )
+
+        if self.uses_hybrid_backbone and self.architectures == ["DFlash2DraftModel"]:
+            # Prevent stock vLLM DFlash2DraftModel from attempting a partial weight
+            # load against hybrid DFlare / ShortConv / Block-MoE checkpoints.
+            self.architectures = ["DFlash2HybridDraftModel"]
 
         return self

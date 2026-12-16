@@ -1,6 +1,6 @@
 """DFlash transformer body, independent of vocabulary and training objectives."""
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
@@ -20,19 +20,17 @@ from speculators.models.utils import flatten_rope_parameters
 class DFlashBackbone(nn.Module):
     decoder_layer_class: ClassVar[type[DFlashDecoderLayer] | None] = None
 
-    def __init__(
+    def _build_layers(
         self,
         tl_config: PretrainedConfig,
-        num_target_layers: int,
-        **decoder_layer_kwargs: int,
-    ) -> None:
-        super().__init__()
+        **decoder_layer_kwargs: Any,
+    ) -> nn.ModuleList:
         decoder_layer_class = self.decoder_layer_class or (
             DFlashMLADecoderLayer
             if tl_config.model_type == "deepseek_v3"
             else Qwen3DFlashDecoderLayer
         )
-        self.layers = nn.ModuleList(
+        return nn.ModuleList(
             [
                 decoder_layer_class(
                     tl_config,  # type: ignore[arg-type]
@@ -42,6 +40,30 @@ class DFlashBackbone(nn.Module):
                 for layer_idx in range(tl_config.num_hidden_layers)
             ]
         )
+
+    def _build_context_projection(
+        self,
+        tl_config: PretrainedConfig,
+        num_target_layers: int,
+    ) -> None:
+        self.fc = nn.Linear(
+            num_target_layers * tl_config.hidden_size,
+            tl_config.hidden_size,
+            bias=False,
+        )
+        self.hidden_norm = Qwen3RMSNorm(
+            tl_config.hidden_size,
+            eps=tl_config.rms_norm_eps,  # type: ignore[arg-type]
+        )
+
+    def __init__(
+        self,
+        tl_config: PretrainedConfig,
+        num_target_layers: int,
+        **decoder_layer_kwargs: Any,
+    ) -> None:
+        super().__init__()
+        self.layers = self._build_layers(tl_config, **decoder_layer_kwargs)
         self.sliding_window_indices = [
             i
             for i, layer_type in enumerate(
@@ -57,15 +79,7 @@ class DFlashBackbone(nn.Module):
         rotary_config = flatten_rope_parameters(tl_config)
         self.rotary_emb = Qwen3RotaryEmbedding(rotary_config)  # type: ignore[arg-type]
 
-        self.fc = nn.Linear(
-            num_target_layers * tl_config.hidden_size,
-            tl_config.hidden_size,
-            bias=False,
-        )
-        self.hidden_norm = Qwen3RMSNorm(
-            tl_config.hidden_size,
-            eps=tl_config.rms_norm_eps,  # type: ignore[arg-type]
-        )
+        self._build_context_projection(tl_config, num_target_layers)
 
     def post_init(self) -> None:
         """Run variant initialization after the enclosing model initializes weights."""
