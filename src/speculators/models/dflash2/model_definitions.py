@@ -27,7 +27,7 @@ https://github.com/z-lab/dflash/blob/07ebd93db9f472af339b644bb70221ad8428328a/df
 
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import Literal, cast
+from typing import cast
 
 import torch
 from torch import nn
@@ -35,10 +35,8 @@ from torch.nn import functional
 from transformers.cache_utils import Cache
 from transformers.models.qwen3.modeling_qwen3 import (
     FlashAttentionKwargs,
-    GradientCheckpointingLayer,
     Qwen3Config,
     Qwen3MLP,
-    Qwen3RMSNorm,
 )
 from typing_extensions import Unpack
 
@@ -47,16 +45,15 @@ from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 __all__ = [
     "BlockRoutedMoEMLP",
     "CandidateSelector",
-    "DFlareContextMixer",
     "GroupedDynamicCausalConv",
-    "LFM3BlockGatedShortConv",
-    "LFM3ShortConvDFlash2DecoderLayer",
     "MoERoutingStats",
     "Qwen3DFlash2DecoderLayer",
     "compute_moe_load_balancing_loss",
     "grouped_dynamic_conv",
 ]
 
+# Per Block-MoE layer: router probabilities [num_blocks, num_experts] (float32)
+# and the chosen expert ids [num_blocks, top_k].
 MoERoutingStats = tuple[torch.Tensor, torch.Tensor]
 
 
@@ -188,105 +185,13 @@ class GroupedDynamicCausalConv(nn.Module):
         )
 
 
-class DFlareContextMixer(nn.Module):
-    """Per-attention-layer softmax mixture and RMSNorm over verifier hidden states."""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        *,
-        num_target_layers: int,
-        rms_norm_eps: float,
-    ) -> None:
-        super().__init__()
-        if num_target_layers < 1:
-            raise ValueError(
-                f"num_target_layers must be >= 1, got {num_target_layers}."
-            )
-        self.hidden_size = hidden_size
-        self.num_target_layers = num_target_layers
-        self.mix_logits = nn.Parameter(torch.zeros(num_target_layers))
-        self.norm = Qwen3RMSNorm(hidden_size, eps=rms_norm_eps)
-
-    def reset_parameters(self) -> None:
-        """Restore uniform layer weights and unit RMSNorm gain."""
-        with torch.no_grad():
-            self.mix_logits.zero_()
-            self.norm.weight.fill_(1.0)
-
-    def forward(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        expected_width = self.num_target_layers * self.hidden_size
-        if target_hidden.shape[-1] != expected_width:
-            raise ValueError(
-                "target_hidden last dimension must equal "
-                f"num_target_layers * hidden_size ({expected_width}), got "
-                f"{target_hidden.shape[-1]}."
-            )
-        stacked = target_hidden.view(
-            *target_hidden.shape[:-1],
-            self.num_target_layers,
-            self.hidden_size,
-        )
-        weights = torch.softmax(self.mix_logits, dim=0, dtype=torch.float32)
-        weight_shape = (*([1] * (stacked.ndim - 2)), self.num_target_layers, 1)
-        mixed = (stacked.float() * weights.view(weight_shape)).sum(dim=-2)
-        return self.norm(mixed.to(target_hidden.dtype))
-
-
-class LFM3BlockGatedShortConv(nn.Module):
-    """Block-isolated bidirectional LFM3 gated depthwise short convolution."""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        *,
-        block_size: int,
-        kernel_size: int = 7,
-    ) -> None:
-        super().__init__()
-        if block_size < 1:
-            raise ValueError(f"block_size must be >= 1, got {block_size}.")
-        if kernel_size < 1:
-            raise ValueError(f"kernel_size must be >= 1, got {kernel_size}.")
-        self.hidden_size = hidden_size
-        self.block_size = block_size
-        self.kernel_size = kernel_size
-        self.left_pad = (kernel_size - 1) // 2
-        self.right_pad = kernel_size // 2
-        self.in_proj = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
-        self.conv = nn.Conv1d(
-            hidden_size,
-            hidden_size,
-            kernel_size=kernel_size,
-            groups=hidden_size,
-            bias=False,
-        )
-        self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if hidden_states.shape[-2] % self.block_size:
-            raise ValueError(
-                f"token dimension ({hidden_states.shape[-2]}) must be divisible "
-                f"by block_size ({self.block_size})."
-            )
-        b_gate, c_gate, x_val = self.in_proj(hidden_states).chunk(3, dim=-1)
-        bx_blocks = (
-            (b_gate * x_val)
-            .reshape(-1, self.block_size, self.hidden_size)
-            .transpose(1, 2)
-        )
-        padded = functional.pad(bx_blocks, (self.left_pad, self.right_pad))
-        conv_out = functional.conv1d(
-            padded,
-            self.conv.weight.to(padded.dtype),
-            groups=self.hidden_size,
-        ).transpose(1, 2)
-        gated = c_gate * conv_out.reshape_as(c_gate)
-        return self.out_proj(gated)
-
-
 class BlockRoutedMoEMLP(nn.Module):
-    """SwiGLU MoE routed once per draft block from slot 0 (anchor representation)."""
+    """SwiGLU mixture of experts routed once per draft block.
+
+    The router reads each block's slot 0 (the anchor), so all ``block_size`` slots
+    of a block use the same ``top_k`` experts. A serving kernel then reads at most
+    ``top_k`` experts per request rather than up to ``block_size * top_k``.
+    """
 
     def __init__(
         self,
@@ -294,73 +199,57 @@ class BlockRoutedMoEMLP(nn.Module):
         *,
         block_size: int,
         num_experts: int,
-        top_k: int = 2,
-        expert_intermediate_size: int | None = None,
+        top_k: int,
+        expert_intermediate_size: int,
         shared_intermediate_size: int = 0,
     ) -> None:
         super().__init__()
-        if block_size < 1:
-            raise ValueError(f"block_size must be >= 1, got {block_size}.")
-        if num_experts < 1:
-            raise ValueError(f"num_experts must be >= 1, got {num_experts}.")
-        if top_k < 1 or top_k > num_experts:
-            raise ValueError(
-                f"top_k ({top_k}) must be in [1, num_experts ({num_experts})]."
-            )
-        resolved_inter = expert_intermediate_size or max(
-            64, config.intermediate_size // num_experts
-        )
         self.hidden_size = config.hidden_size
         self.block_size = block_size
-        self.num_experts = num_experts
         self.top_k = top_k
-        self.expert_intermediate_size = resolved_inter
-        self.shared_intermediate_size = shared_intermediate_size
-
         self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
-        expert_cfg = deepcopy(config)
-        expert_cfg.intermediate_size = resolved_inter
-        self.experts = nn.ModuleList([Qwen3MLP(expert_cfg) for _ in range(num_experts)])
+        expert_config = deepcopy(config)
+        expert_config.intermediate_size = expert_intermediate_size
+        self.experts = nn.ModuleList(
+            [Qwen3MLP(expert_config) for _ in range(num_experts)]
+        )
         self.shared_expert: Qwen3MLP | None = None
         if shared_intermediate_size > 0:
-            shared_cfg = deepcopy(config)
-            shared_cfg.intermediate_size = shared_intermediate_size
-            self.shared_expert = Qwen3MLP(shared_cfg)
+            shared_config = deepcopy(config)
+            shared_config.intermediate_size = shared_intermediate_size
+            self.shared_expert = Qwen3MLP(shared_config)
 
     def forward(
         self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if hidden_states.shape[-2] % self.block_size:
-            raise ValueError(
-                f"token dimension ({hidden_states.shape[-2]}) must be divisible "
-                f"by block_size ({self.block_size})."
-            )
+    ) -> tuple[torch.Tensor, MoERoutingStats]:
         blocks = hidden_states.reshape(-1, self.block_size, self.hidden_size)
-        anchor_hidden = blocks[:, 0, :]
-        router_logits = self.router(anchor_hidden)
-        router_probs = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
-        topk_probs, topk_ids = torch.topk(router_probs, self.top_k, dim=-1)
-        if self.top_k > 1:
-            topk_weights = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp_min(
-                1e-12
-            )
-        else:
-            topk_weights = topk_probs
-
-        sparse_weights = torch.zeros_like(router_probs).scatter_(
+        router_probs = torch.softmax(
+            self.router(blocks[:, 0]), dim=-1, dtype=torch.float32
+        )
+        topk_probs, topk_ids = router_probs.topk(self.top_k, dim=-1)
+        # With top_k == 1, keep the raw probability (as Switch Transformer does) so
+        # the task loss still trains the router; renormalizing would make it 1.
+        topk_weights = (
+            topk_probs
+            if self.top_k == 1
+            else topk_probs / topk_probs.sum(dim=-1, keepdim=True)
+        )
+        expert_weights = torch.zeros_like(router_probs).scatter_(
             1, topk_ids, topk_weights
         )
+
+        # Training runs every expert densely and zeroes the unselected ones.
         output = torch.zeros_like(blocks)
-        for expert_idx, raw_expert in enumerate(self.experts):
-            expert = cast("Qwen3MLP", raw_expert)
-            weight = sparse_weights[:, expert_idx].to(blocks.dtype)[:, None, None]
-            # Scale the bias-free SwiGLU activation before down_proj so autograd
-            # retains [M, Q, I_e] rather than [M, Q, D] per expert.
+        for expert_idx, module in enumerate(self.experts):
+            expert = cast("Qwen3MLP", module)
+            weight = expert_weights[:, expert_idx, None, None].to(blocks.dtype)
+            # Weighting before down_proj keeps [blocks, Q, I_e] for backward, not
+            # [blocks, Q, D] per expert.
             inter = expert.act_fn(expert.gate_proj(blocks)) * expert.up_proj(blocks)
             output = output + expert.down_proj(inter * weight)
         if self.shared_expert is not None:
             output = output + self.shared_expert(blocks)
-        return output.reshape_as(hidden_states), router_probs, topk_ids
+        return output.reshape_as(hidden_states), (router_probs, topk_ids)
 
 
 def compute_moe_load_balancing_loss(
@@ -368,57 +257,33 @@ def compute_moe_load_balancing_loss(
     loss_mask: torch.Tensor,
     block_size: int,
 ) -> torch.Tensor:
-    """Compute Switch-style block-routing load-balancing loss over valid blocks."""
+    """Switch Transformer load-balancing loss, averaged over Block-MoE layers.
+
+    Per layer: ``num_experts * sum_i(f_i * P_i)``, where ``f_i`` is the fraction of
+    expert picks and ``P_i`` the mean router probability for expert ``i``, both over
+    blocks with at least one supervised position. Balanced routing gives 1.
+    """
     if not moe_routing:
         return loss_mask.new_zeros((), dtype=torch.float32)
+    valid = loss_mask.reshape(-1, block_size).gt(0).any(dim=-1).float()
+    # Clamped instead of branching on zero, to avoid a device sync.
+    num_valid = valid.sum().clamp_min(1.0)
 
-    valid_mask = loss_mask.reshape(-1, block_size).gt(0).any(dim=-1).to(torch.float32)
-    valid_blocks = valid_mask.sum()
-    denom = valid_blocks.clamp_min(1.0)
-    has_valid = (valid_blocks > 0).to(torch.float32)
-
-    total_loss = valid_mask.new_zeros(())
+    total = valid.new_zeros(())
     for router_probs, topk_ids in moe_routing:
-        num_experts = router_probs.shape[-1]
-        top_k = topk_ids.shape[-1]
-        mean_prob = (router_probs * valid_mask.unsqueeze(-1)).sum(dim=0) / denom
-        expert_hits = (
-            functional.one_hot(topk_ids, num_classes=num_experts)
-            .to(torch.float32)
-            .sum(dim=1)
-        )
-        expert_frac = (expert_hits * valid_mask.unsqueeze(-1)).sum(dim=0) / (
-            denom * top_k
-        )
-        layer_loss = num_experts * (expert_frac * mean_prob).sum()
-        total_loss = total_loss + layer_loss * has_valid
-
-    return total_loss / len(moe_routing)
-
-
-def _build_dflash2_mlp(
-    config: Qwen3Config,
-    *,
-    block_size: int,
-    moe_num_experts: int,
-    moe_top_k: int,
-    moe_expert_intermediate_size: int | None,
-    moe_shared_intermediate_size: int,
-) -> nn.Module:
-    if moe_num_experts > 0:
-        return BlockRoutedMoEMLP(
-            config,
-            block_size=block_size,
-            num_experts=moe_num_experts,
-            top_k=moe_top_k,
-            expert_intermediate_size=moe_expert_intermediate_size,
-            shared_intermediate_size=moe_shared_intermediate_size,
-        )
-    return Qwen3MLP(config)
+        num_experts, top_k = router_probs.shape[-1], topk_ids.shape[-1]
+        picks = functional.one_hot(topk_ids, num_experts).float().sum(dim=1)
+        pick_frac = (picks * valid[:, None]).sum(dim=0) / (num_valid * top_k)
+        mean_prob = (router_probs * valid[:, None]).sum(dim=0) / num_valid
+        total = total + num_experts * (pick_frac * mean_prob).sum()
+    return total / len(moe_routing)
 
 
 class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
-    """DFlash decoder layer with optional local conv, DFlare context, and Block-MoE."""
+    """DFlash decoder layer with local convolution around attention and MLP.
+
+    With ``moe_num_experts > 0`` the MLP is a :class:`BlockRoutedMoEMLP`.
+    """
 
     def __init__(
         self,
@@ -428,59 +293,35 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         block_size: int,
         conv_kernel_size: int,
         conv_group_size: int,
-        num_target_layers: int | None = None,
-        context_fusion: Literal["fc", "dflare"] = "fc",
         moe_num_experts: int = 0,
         moe_top_k: int = 2,
-        moe_expert_intermediate_size: int | None = None,
+        moe_expert_intermediate_size: int = 0,
         moe_shared_intermediate_size: int = 0,
     ) -> None:
         super().__init__(config=config, layer_idx=layer_idx)
         if moe_num_experts > 0:
-            self.mlp = _build_dflash2_mlp(  # type: ignore[assignment]
+            self.mlp = BlockRoutedMoEMLP(  # type: ignore[assignment]
                 config,
                 block_size=block_size,
-                moe_num_experts=moe_num_experts,
-                moe_top_k=moe_top_k,
-                moe_expert_intermediate_size=moe_expert_intermediate_size,
-                moe_shared_intermediate_size=moe_shared_intermediate_size,
+                num_experts=moe_num_experts,
+                top_k=moe_top_k,
+                expert_intermediate_size=moe_expert_intermediate_size,
+                shared_intermediate_size=moe_shared_intermediate_size,
             )
-        if conv_kernel_size > 0:
-            conv_kwargs = {
-                "block_size": block_size,
-                "kernel_size": conv_kernel_size,
-                "group_size": conv_group_size,
-            }
-            self.attention_conv: GroupedDynamicCausalConv | None = (
-                GroupedDynamicCausalConv(config.hidden_size, **conv_kwargs)
-            )
-            self.mlp_conv: GroupedDynamicCausalConv | None = GroupedDynamicCausalConv(
-                config.hidden_size, **conv_kwargs
-            )
-        else:
-            self.attention_conv = None
-            self.mlp_conv = None
-
-        self.context_mixer: DFlareContextMixer | None = None
-        if context_fusion == "dflare":
-            if num_target_layers is None:
-                raise ValueError(
-                    "num_target_layers is required when context_fusion='dflare'."
-                )
-            self.context_mixer = DFlareContextMixer(
-                config.hidden_size,
-                num_target_layers=num_target_layers,
-                rms_norm_eps=config.rms_norm_eps,
-            )
+        conv_kwargs = {
+            "block_size": block_size,
+            "kernel_size": conv_kernel_size,
+            "group_size": conv_group_size,
+        }
+        self.attention_conv = GroupedDynamicCausalConv(
+            config.hidden_size, **conv_kwargs
+        )
+        self.mlp_conv = GroupedDynamicCausalConv(config.hidden_size, **conv_kwargs)
 
     def reset_convolutions(self) -> None:
         """Restore the DFlash-equivalent identity initialization."""
-        if self.attention_conv is not None:
-            self.attention_conv.reset_parameters()
-        if self.mlp_conv is not None:
-            self.mlp_conv.reset_parameters()
-        if self.context_mixer is not None:
-            self.context_mixer.reset_parameters()
+        self.attention_conv.reset_parameters()
+        self.mlp_conv.reset_parameters()
 
     def forward(  # type: ignore[override]
         self,
@@ -497,18 +338,11 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         return_routing: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> torch.Tensor | tuple[torch.Tensor, MoERoutingStats | None]:
+        """Run the layer; ``return_routing`` also returns the Block-MoE routing."""
         assert hidden_states is not None  # noqa: S101
-        if self.context_mixer is not None:
-            assert target_hidden is not None  # noqa: S101
-            target_hidden = self.context_mixer(target_hidden)
-
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        attn_output_kernel: torch.Tensor | None = None
-        if self.attention_conv is not None:
-            hidden_states, attn_output_kernel = self.attention_conv.prepare(
-                hidden_states
-            )
+        hidden_states, output_kernel = self.attention_conv.prepare(hidden_states)
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             target_hidden=target_hidden,
@@ -521,118 +355,18 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
             position_embeddings=position_embeddings,
             **kwargs,
         )[0]
-        if self.attention_conv is not None and attn_output_kernel is not None:
-            hidden_states = self.attention_conv.finish(
-                hidden_states, attn_output_kernel
-            )
+        hidden_states = self.attention_conv.finish(hidden_states, output_kernel)
         hidden_states = residual + hidden_states
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        mlp_output_kernel: torch.Tensor | None = None
-        if self.mlp_conv is not None:
-            hidden_states, mlp_output_kernel = self.mlp_conv.prepare(hidden_states)
-
+        hidden_states, output_kernel = self.mlp_conv.prepare(hidden_states)
         routing: MoERoutingStats | None = None
         if isinstance(self.mlp, BlockRoutedMoEMLP):
-            hidden_states, router_probs, topk_ids = self.mlp(hidden_states)
-            routing = (router_probs, topk_ids)
+            hidden_states, routing = self.mlp(hidden_states)
         else:
             hidden_states = self.mlp(hidden_states)
-        if self.mlp_conv is not None and mlp_output_kernel is not None:
-            hidden_states = self.mlp_conv.finish(hidden_states, mlp_output_kernel)
-        output = residual + hidden_states
-        return (output, routing) if return_routing else output
-
-
-class LFM3ShortConvDFlash2DecoderLayer(GradientCheckpointingLayer):
-    """KV-cache-free DFlash2 decoder layer using LFM3 block-isolated gated ShortConv."""
-
-    def __init__(
-        self,
-        config: Qwen3Config,
-        layer_idx: int,
-        *,
-        block_size: int,
-        short_conv_kernel_size: int = 7,
-        conv_kernel_size: int = 0,
-        conv_group_size: int = 16,
-        moe_num_experts: int = 0,
-        moe_top_k: int = 2,
-        moe_expert_intermediate_size: int | None = None,
-        moe_shared_intermediate_size: int = 0,
-    ) -> None:
-        super().__init__()
-        self.layer_idx = layer_idx
-        self.hidden_size = config.hidden_size
-        self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.short_conv = LFM3BlockGatedShortConv(
-            config.hidden_size,
-            block_size=block_size,
-            kernel_size=short_conv_kernel_size,
-        )
-        self.post_attention_layernorm = Qwen3RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.mlp_conv: GroupedDynamicCausalConv | None = (
-            GroupedDynamicCausalConv(
-                config.hidden_size,
-                block_size=block_size,
-                kernel_size=conv_kernel_size,
-                group_size=conv_group_size,
-            )
-            if conv_kernel_size > 0
-            else None
-        )
-        self.mlp = _build_dflash2_mlp(
-            config,
-            block_size=block_size,
-            moe_num_experts=moe_num_experts,
-            moe_top_k=moe_top_k,
-            moe_expert_intermediate_size=moe_expert_intermediate_size,
-            moe_shared_intermediate_size=moe_shared_intermediate_size,
-        )
-
-    def reset_convolutions(self) -> None:
-        """Restore identity initialization for optional MLP dynamic convolution."""
-        if self.mlp_conv is not None:
-            self.mlp_conv.reset_parameters()
-
-    def forward(
-        self,
-        target_hidden: torch.Tensor | None = None,  # noqa: ARG002
-        hidden_states: torch.Tensor | None = None,
-        attention_mask: torch.Tensor | None = None,  # noqa: ARG002
-        position_ids: torch.LongTensor | None = None,  # noqa: ARG002
-        past_key_value: Cache | None = None,  # noqa: ARG002
-        output_attentions: bool | None = False,  # noqa: ARG002
-        use_cache: bool | None = False,  # noqa: ARG002
-        cache_position: torch.LongTensor | None = None,  # noqa: ARG002
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,  # noqa: ARG002
-        *,
-        return_routing: bool = False,
-        **_kwargs: Unpack[FlashAttentionKwargs],
-    ) -> torch.Tensor | tuple[torch.Tensor, MoERoutingStats | None]:
-        assert hidden_states is not None  # noqa: S101
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.short_conv(hidden_states)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        mlp_output_kernel: torch.Tensor | None = None
-        if self.mlp_conv is not None:
-            hidden_states, mlp_output_kernel = self.mlp_conv.prepare(hidden_states)
-
-        routing: MoERoutingStats | None = None
-        if isinstance(self.mlp, BlockRoutedMoEMLP):
-            hidden_states, router_probs, topk_ids = self.mlp(hidden_states)
-            routing = (router_probs, topk_ids)
-        else:
-            hidden_states = self.mlp(hidden_states)
-        if self.mlp_conv is not None and mlp_output_kernel is not None:
-            hidden_states = self.mlp_conv.finish(hidden_states, mlp_output_kernel)
+        hidden_states = self.mlp_conv.finish(hidden_states, output_kernel)
         output = residual + hidden_states
         return (output, routing) if return_routing else output
 

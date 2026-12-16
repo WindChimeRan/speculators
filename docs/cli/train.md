@@ -205,25 +205,19 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 DFlash2 builds on DFlash, so all DFlash-specific arguments apply as well. It defaults to five draft layers, block size 8, and KL loss.
 
-- **`--conv-kernel-size`** (int, default: `2`) Local dynamic convolution kernel size. Set `0` to disable per-sublayer dynamic convolutions.
+- **`--conv-kernel-size`** (int, default: `2`) Local convolution kernel size.
 
 - **`--conv-group-size`** (int, default: `16`) Channel group size for local convolution.
 
-- **`--context-fusion`** (str, default: `"fc"`) Verifier hidden-state fusion mode. `fc` projects concatenated features with a dense linear layer; `dflare` uses per-attention-layer learned softmax mixing and RMSNorm when draft and verifier `hidden_size` match. Options: `fc`, `dflare`.
+- **`--moe-num-experts`** (int, default: `0`) Routed SwiGLU experts per draft layer, chosen once per draft block from its anchor slot. `0` keeps the dense MLP.
 
-- **`--short-conv-layer-indices`** (int list, default: none) Space-separated draft layer indices (`>= 1`) that replace attention with block-isolated bidirectional LFM3 gated ShortConv. Layer `0` must remain an attention layer to inject verifier context K/V.
+- **`--moe-top-k`** (int, default: `2`) Experts each draft block uses.
 
-- **`--short-conv-kernel-size`** (int, default: `7`) Depthwise convolution kernel size for LFM3 gated ShortConv layers.
+- **`--moe-expert-intermediate-size`** (int, default: `max(64, intermediate_size // moe_num_experts)`) Intermediate size of each routed expert.
 
-- **`--moe-num-experts`** (int, default: `0`) Number of block-routed SwiGLU experts per layer. `0` keeps the standard dense MLP.
+- **`--moe-shared-intermediate-size`** (int, default: `0`) Intermediate size of an always-on shared expert. `0` disables it.
 
-- **`--moe-top-k`** (int, default: `2`) Number of routed experts selected once per draft block from slot 0 when `--moe-num-experts > 0`.
-
-- **`--moe-expert-intermediate-size`** (int, default: `None`) Intermediate size per routed expert. Defaults to `max(64, intermediate_size // moe_num_experts)` when unset.
-
-- **`--moe-shared-intermediate-size`** (int, default: `0`) Intermediate size of an optional always-on shared SwiGLU expert alongside block-routed experts (`0` disables it).
-
-- **`--moe-aux-loss-alpha`** (float, default: `0.01`) Weight of the Switch-style block-routing load-balancing loss over valid draft blocks.
+- **`--moe-aux-loss-alpha`** (float, default: `0.01`) Weight of the Switch Transformer load-balancing loss over the routed experts.
 
 - **`--selector-rank`** (int, default: `256`) Low-rank dimension of the candidate selector.
 

@@ -22,6 +22,12 @@ unary(candidate)
 
 Inference starts with the anchor token and then conditions each position on the token selected at the preceding position. This preserves one parallel draft-model forward pass: only the small selector walks the candidate path.
 
+### Block-Routed MoE (Experimental)
+
+`--moe-num-experts` replaces each draft layer's dense MLP with routed SwiGLU experts plus an optional always-on shared expert. The router reads each draft block's anchor slot and picks `--moe-top-k` experts for the whole block, so a block reads only those experts rather than the full MLP. This targets low-batch serving on bandwidth-bound devices, where draft time scales with the weights read per step. A Switch Transformer load-balancing loss, weighted by `--moe-aux-loss-alpha`, keeps the experts in use.
+
+Training runs every expert and zeroes the unselected ones, so it saves no training compute.
+
 ## Training Objective
 
 The public DFlash2 implementation specifies inference but does not publish its training objective. The current Speculators implementation is therefore an experimental split objective:
@@ -39,32 +45,29 @@ This experimental implementation directly trains full-vocabulary predecessor and
 
 ## Key Parameters
 
-| Parameter                        |  Default | Description                                               |
-| -------------------------------- | -------: | --------------------------------------------------------- |
-| `--conv-kernel-size`             |        2 | Number of causal dynamic-conv taps (`0` disables them)    |
-| `--conv-group-size`              |       16 | Hidden channels sharing a dynamic kernel                  |
-| `--context-fusion`               |     `fc` | Verifier feature fusion (`fc` or per-layer `dflare`)      |
-| `--short-conv-layer-indices`     |     none | Layers (`>= 1`) replacing attention with LFM3 ShortConv   |
-| `--short-conv-kernel-size`       |        7 | Depthwise kernel size for LFM3 gated ShortConv layers     |
-| `--moe-num-experts`              |        0 | Block-routed SwiGLU experts per layer (`0` keeps dense)   |
-| `--moe-top-k`                    |        2 | Routed experts selected once per draft block              |
-| `--moe-expert-intermediate-size` |     auto | Intermediate size per routed expert                       |
-| `--moe-shared-intermediate-size` |        0 | Optional always-on shared SwiGLU expert intermediate size |
-| `--moe-aux-loss-alpha`           |     0.01 | Weight of the block-routed MoE load-balancing loss        |
-| `--selector-rank`                |      256 | Rank of the transition factorization                      |
-| `--selector-top-k`               |       16 | Unary candidates reranked per position                    |
-| `--selector-loss-alpha`          |      1.0 | Weight of the selector K-way CE term                      |
-| `--selector-miss-policy`         | `strict` | Gold-miss handling: `replace` or `strict`                 |
+| Parameter                        |  Default | Description                                        |
+| -------------------------------- | -------: | -------------------------------------------------- |
+| `--conv-kernel-size`             |        2 | Number of causal convolution taps                  |
+| `--conv-group-size`              |       16 | Hidden channels sharing a dynamic kernel           |
+| `--moe-num-experts`              |        0 | Routed experts per layer (`0` keeps the dense MLP) |
+| `--moe-top-k`                    |        2 | Experts each draft block uses                      |
+| `--moe-expert-intermediate-size` |     auto | Intermediate size of each routed expert            |
+| `--moe-shared-intermediate-size` |        0 | Shared expert intermediate size (`0` disables it)  |
+| `--moe-aux-loss-alpha`           |     0.01 | Weight of the load-balancing loss                  |
+| `--selector-rank`                |      256 | Rank of the transition factorization               |
+| `--selector-top-k`               |       16 | Unary candidates reranked per position             |
+| `--selector-loss-alpha`          |      1.0 | Weight of the selector K-way CE term               |
+| `--selector-miss-policy`         | `strict` | Gold-miss handling: `replace` or `strict`          |
 
 All [DFlash](dflash.md) backbone parameters also apply. DFlash2 defaults to five draft layers, block size 8, `sample_from_anchor: False`, fixed exponential position weighting, and KL divergence loss. Set all shared knobs explicitly when comparing it with another algorithm.
-
-For small target models (`0.8B-4B`) targeting bandwidth-constrained inference hardware such as NVIDIA GB10, see the [Small-Model DFlash2 Hybrid Design & GB10 Benchmark Guide](../../developer/small_model_dflash2_gb10.md).
 
 To train your own, see `examples/train/dflash2_qwen3_8b_ultrachat_online_5k.sh`.
 
 ## Serving
 
 Checkpoints emitted here follow the public Z Lab weight contract but use a speculators config. They can be served in vLLM using `vllm serve ./checkpoint`.
+
+vLLM cannot serve Block-MoE checkpoints yet: its DFlash2 loader rejects the expert weights.
 
 ## Research and Implementation Reference
 

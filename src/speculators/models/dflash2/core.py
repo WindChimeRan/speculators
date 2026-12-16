@@ -1,4 +1,3 @@
-import warnings
 from typing import ClassVar, cast
 
 import torch
@@ -33,26 +32,26 @@ class DFlash2DraftModel(DFlashDraftModel):
     """DFlash with local convolution and bilinear candidate reranking."""
 
     config_class: ClassVar[type[DFlash2SpeculatorConfig]] = DFlash2SpeculatorConfig  # type: ignore[misc,assignment]
-    _no_split_modules = [
-        "Qwen3DFlash2DecoderLayer",
-        "LFM3ShortConvDFlash2DecoderLayer",
-    ]
+    _no_split_modules = ["Qwen3DFlash2DecoderLayer"]
 
     def _make_backbone(self, config: DFlashSpeculatorConfig) -> DFlash2Backbone:
         assert isinstance(config, DFlash2SpeculatorConfig)  # noqa: S101
+        moe_kwargs: dict[str, int] = {}
+        if config.moe_num_experts > 0:
+            assert config.moe_expert_intermediate_size is not None  # noqa: S101
+            moe_kwargs = {
+                "moe_num_experts": config.moe_num_experts,
+                "moe_top_k": config.moe_top_k,
+                "moe_expert_intermediate_size": config.moe_expert_intermediate_size,
+                "moe_shared_intermediate_size": config.moe_shared_intermediate_size,
+            }
         return DFlash2Backbone(
             config.transformer_layer_config,
             len(self.target_layer_ids),
             block_size=config.block_size,
             conv_kernel_size=config.conv_kernel_size,
             conv_group_size=config.conv_group_size,
-            context_fusion=config.context_fusion,
-            short_conv_layer_indices=config.short_conv_layer_indices,
-            short_conv_kernel_size=config.short_conv_kernel_size,
-            moe_num_experts=config.moe_num_experts,
-            moe_top_k=config.moe_top_k,
-            moe_expert_intermediate_size=config.moe_expert_intermediate_size,
-            moe_shared_intermediate_size=config.moe_shared_intermediate_size,
+            **moe_kwargs,
         )
 
     def __init__(self, config: DFlash2SpeculatorConfig) -> None:
@@ -69,14 +68,8 @@ class DFlash2DraftModel(DFlashDraftModel):
                 f"verifier_vocab_size ({target_vocab_size})."
             )
         super().__init__(config=config)
-        assert isinstance(self.backbone, DFlash2Backbone)  # noqa: S101
-        attn_indices = self.backbone.attention_layer_indices
-        sliding_attn = [
-            i for i in attn_indices if i in self.backbone.sliding_window_indices
-        ]
-        self.uses_sliding_window_attn = bool(sliding_attn)
-        self.uses_full_attn = len(sliding_attn) < len(attn_indices)
         if config.moe_num_experts > 0:
+            # The load-balancing loss needs each layer's routing.
             self.aux_outputs = ("moe_routing",)  # type: ignore[misc]
 
         initializer_range = getattr(
@@ -103,9 +96,6 @@ class DFlash2DraftModel(DFlashDraftModel):
             **cls._build_base_config_kwargs("dflash2", verifier_config, **kwargs),
             conv_kernel_size=kwargs.get("conv_kernel_size", 2),
             conv_group_size=kwargs.get("conv_group_size", 16),
-            context_fusion=kwargs.get("context_fusion", "fc"),
-            short_conv_layer_indices=kwargs.get("short_conv_layer_indices") or [],
-            short_conv_kernel_size=kwargs.get("short_conv_kernel_size", 7),
             moe_num_experts=kwargs.get("moe_num_experts", 0),
             moe_top_k=kwargs.get("moe_top_k", 2),
             moe_expert_intermediate_size=kwargs.get("moe_expert_intermediate_size"),
@@ -113,13 +103,6 @@ class DFlash2DraftModel(DFlashDraftModel):
             selector_rank=kwargs.get("selector_rank", 256),
             selector_top_k=kwargs.get("selector_top_k", 16),
         )
-        if config.uses_hybrid_backbone:
-            warnings.warn(
-                "Hybrid DFlash2 options (DFlare, ShortConv, conv_kernel_size=0, or "
-                "Block-Routed MoE) export architectures=['DFlash2HybridDraftModel'] "
-                "and require companion vLLM hybrid DFlash2 loader support for serving.",
-                stacklevel=2,
-            )
         model = cls(config=config)
         model.load_vocab_mappings(t2d, d2t)
         model.load_verifier_weights()
