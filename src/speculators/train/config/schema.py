@@ -546,13 +546,73 @@ class DFlashArgs(_Group):
 
 
 class DFlash2Args(_Group):
-    """DFlash2-exclusive local-convolution and candidate-selector knobs."""
+    """DFlash2-exclusive local-convolution, hybrid-backbone, and selector knobs."""
 
     conv_kernel_size: int = Field(
-        default=2, description="DFlash2: local convolution kernel size."
+        default=2,
+        ge=0,
+        description=(
+            "DFlash2: local dynamic convolution kernel size "
+            "(0 disables per-sublayer dynamic convolutions)."
+        ),
     )
     conv_group_size: int = Field(
-        default=16, description="DFlash2: channel group size for local convolution."
+        default=16,
+        ge=1,
+        description="DFlash2: channel group size for local convolution.",
+    )
+    context_fusion: Literal["fc", "dflare"] = Field(
+        default="fc",
+        description=(
+            "DFlash2: verifier hidden-state fusion mode ('fc' dense linear vs "
+            "'dflare' per-attention-layer learned softmax mixture + RMSNorm)."
+        ),
+    )
+    short_conv_layer_indices: list[int] = Field(
+        default_factory=list,
+        description=(
+            "DFlash2: draft layer indices (excluding layer 0) that replace "
+            "attention with block-isolated bidirectional LFM3 gated ShortConv."
+        ),
+    )
+    short_conv_kernel_size: int = Field(
+        default=7,
+        ge=1,
+        description="DFlash2: depthwise kernel size for LFM3 gated ShortConv layers.",
+    )
+    moe_num_experts: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "DFlash2: number of block-routed SwiGLU experts per layer "
+            "(0 keeps a dense MLP)."
+        ),
+    )
+    moe_top_k: int = Field(
+        default=2,
+        ge=1,
+        description="DFlash2: number of routed experts selected once per draft block.",
+    )
+    moe_expert_intermediate_size: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "DFlash2: intermediate size per routed expert "
+            "(defaults to max(64, intermediate_size // moe_num_experts))."
+        ),
+    )
+    moe_shared_intermediate_size: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "DFlash2: intermediate size of an always-on shared SwiGLU expert "
+            "alongside block-routed experts (0 disables the shared expert)."
+        ),
+    )
+    moe_aux_loss_alpha: float = Field(
+        default=0.01,
+        ge=0.0,
+        description="DFlash2: weight of the block-routed MoE load-balancing loss.",
     )
     selector_rank: int = Field(
         default=256,

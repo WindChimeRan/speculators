@@ -32,7 +32,9 @@ nav:
           - Governance: developer/governance.md
           - Code of Conduct: developer/code_of_conduct.md
           - Add New Spec Decode Algorithm: developer/add_algorithm.md
-          - Design Documents: developer/design_docs.md
+          - Design Documents:
+                - developer/design_docs.md
+                - Small-Model DFlash2 (GB10): developer/small_model_dflash2_gb10.md
           - Branding Guidelines: developer/branding.md
     - API Reference:
           - api/index.md
