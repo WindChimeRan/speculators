@@ -1,4 +1,4 @@
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import torch
 from transformers import PretrainedConfig
@@ -15,7 +15,10 @@ from speculators.models.dflash2.metrics import (
     compute_metrics,
     selector_training_candidates,
 )
-from speculators.models.dflash2.model_definitions import CandidateSelector
+from speculators.models.dflash2.model_definitions import (
+    CandidateSelector,
+    MoERoutingStats,
+)
 
 _DEFAULT_LOSS_CONFIG: LossConfig = {"kl_div": (kl_div_loss, 1.0)}
 
@@ -33,12 +36,22 @@ class DFlash2DraftModel(DFlashDraftModel):
 
     def _make_backbone(self, config: DFlashSpeculatorConfig) -> DFlash2Backbone:
         assert isinstance(config, DFlash2SpeculatorConfig)  # noqa: S101
+        moe_kwargs: dict[str, int] = {}
+        if config.moe_num_experts > 0:
+            assert config.moe_expert_intermediate_size is not None  # noqa: S101
+            moe_kwargs = {
+                "moe_num_experts": config.moe_num_experts,
+                "moe_top_k": config.moe_top_k,
+                "moe_expert_intermediate_size": config.moe_expert_intermediate_size,
+                "moe_shared_intermediate_size": config.moe_shared_intermediate_size,
+            }
         return DFlash2Backbone(
             config.transformer_layer_config,
             len(self.target_layer_ids),
             block_size=config.block_size,
             conv_kernel_size=config.conv_kernel_size,
             conv_group_size=config.conv_group_size,
+            **moe_kwargs,
         )
 
     def __init__(self, config: DFlash2SpeculatorConfig) -> None:
@@ -55,6 +68,9 @@ class DFlash2DraftModel(DFlashDraftModel):
                 f"verifier_vocab_size ({target_vocab_size})."
             )
         super().__init__(config=config)
+        if config.moe_num_experts > 0:
+            # The load-balancing loss needs each layer's routing.
+            self.aux_outputs = ("moe_routing",)  # type: ignore[misc]
 
         initializer_range = getattr(
             config.transformer_layer_config, "initializer_range", 0.02
@@ -80,6 +96,10 @@ class DFlash2DraftModel(DFlashDraftModel):
             **cls._build_base_config_kwargs("dflash2", verifier_config, **kwargs),
             conv_kernel_size=kwargs.get("conv_kernel_size", 2),
             conv_group_size=kwargs.get("conv_group_size", 16),
+            moe_num_experts=kwargs.get("moe_num_experts", 0),
+            moe_top_k=kwargs.get("moe_top_k", 2),
+            moe_expert_intermediate_size=kwargs.get("moe_expert_intermediate_size"),
+            moe_shared_intermediate_size=kwargs.get("moe_shared_intermediate_size", 0),
             selector_rank=kwargs.get("selector_rank", 256),
             selector_top_k=kwargs.get("selector_top_k", 16),
         )
@@ -103,6 +123,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
             "selector_loss_alpha": kwargs.get("selector_loss_alpha", 1.0),
             "selector_miss_policy": kwargs.get("selector_miss_policy", "strict"),
+            "moe_aux_loss_alpha": kwargs.get("moe_aux_loss_alpha", 0.01),
         }
         return dict(shared), dict(shared)
 
@@ -122,6 +143,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
         selector_miss_policy: str = "strict",
+        moe_aux_loss_alpha: float = 0.01,
         **kwargs,
     ):
         return super().forward(
@@ -140,6 +162,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             loss_kwargs={
                 "selector_loss_alpha": selector_loss_alpha,
                 "selector_miss_policy": selector_miss_policy,
+                "moe_aux_loss_alpha": moe_aux_loss_alpha,
             },
             **kwargs,
         )
@@ -183,6 +206,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             contains_target,
             selected_token_ids,
             target_ids,
+            cast("tuple[MoERoutingStats, ...] | None", output.aux.get("moe_routing")),
         )
 
     def compute_loss_and_metrics(
@@ -198,6 +222,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         dpace_alpha: float,
         selector_loss_alpha=1.0,
         selector_miss_policy="strict",
+        moe_aux_loss_alpha=0.01,
         **_kwargs,
     ):
         return compute_metrics(
@@ -214,4 +239,5 @@ class DFlash2DraftModel(DFlashDraftModel):
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             selector_miss_policy=selector_miss_policy,
+            moe_aux_loss_alpha=moe_aux_loss_alpha,
         )

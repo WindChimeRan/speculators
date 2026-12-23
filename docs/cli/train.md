@@ -219,6 +219,16 @@ DFlash2 builds on DFlash, so all DFlash-specific arguments apply as well. It def
 
 - **`--conv-group-size`** (int, default: `16`) Channel group size for local convolution.
 
+- **`--moe-num-experts`** (int, default: `0`) Routed SwiGLU experts per draft layer, chosen once per draft block from its anchor slot. `0` keeps the dense MLP.
+
+- **`--moe-top-k`** (int, default: `2`) Experts each draft block uses.
+
+- **`--moe-expert-intermediate-size`** (int, default: `max(64, intermediate_size // moe_num_experts)`) Intermediate size of each routed expert.
+
+- **`--moe-shared-intermediate-size`** (int, default: `0`) Intermediate size of an always-on shared expert. `0` disables it.
+
+- **`--moe-aux-loss-alpha`** (float, default: `0.01`) Weight of the Switch Transformer load-balancing loss over the routed experts.
+
 - **`--selector-rank`** (int, default: `256`) Low-rank dimension of the candidate selector.
 
 - **`--selector-top-k`** (int, default: `16`) Number of candidates retained per position.

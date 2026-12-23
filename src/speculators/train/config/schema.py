@@ -553,13 +553,44 @@ class DFlashArgs(_Group):
 
 
 class DFlash2Args(_Group):
-    """DFlash2-exclusive local-convolution and candidate-selector knobs."""
+    """DFlash2-exclusive local-convolution, Block-MoE and candidate-selector knobs."""
 
     conv_kernel_size: int = Field(
         default=2, description="DFlash2: local convolution kernel size."
     )
     conv_group_size: int = Field(
         default=16, description="DFlash2: channel group size for local convolution."
+    )
+    moe_num_experts: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "DFlash2: routed SwiGLU experts per layer, chosen once per draft block "
+            "(0 keeps the dense MLP)."
+        ),
+    )
+    moe_top_k: int = Field(
+        default=2, ge=1, description="DFlash2: routed experts each draft block uses."
+    )
+    moe_expert_intermediate_size: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "DFlash2: intermediate size of each routed expert "
+            "(default: max(64, intermediate_size // moe_num_experts))."
+        ),
+    )
+    moe_shared_intermediate_size: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "DFlash2: intermediate size of an always-on shared expert (0 disables it)."
+        ),
+    )
+    moe_aux_loss_alpha: float = Field(
+        default=0.01,
+        ge=0.0,
+        description="DFlash2: weight of the Block-MoE load-balancing loss.",
     )
     selector_rank: int = Field(
         default=256,

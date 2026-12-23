@@ -16,6 +16,10 @@ from speculators.losses import (
     compound_loss,
 )
 from speculators.models.dflash.utils import block_positions_and_loss_decay
+from speculators.models.dflash2.model_definitions import (
+    MoERoutingStats,
+    compute_moe_load_balancing_loss,
+)
 from speculators.models.metrics import (
     compute_analytical_block_acceptance,
     compute_base_metrics,
@@ -35,6 +39,7 @@ class SelectorTrainingOutput(NamedTuple):
     contains_target: torch.Tensor
     selected_token_ids: torch.Tensor
     target_ids: torch.Tensor
+    moe_routing: tuple[MoERoutingStats, ...] | None = None
 
 
 def selector_training_candidates(
@@ -235,8 +240,9 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     selector_miss_policy: str = "strict",
+    moe_aux_loss_alpha: float = 0.01,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Combine the unary DFlash objective with the selector objective."""
+    """Combine the unary DFlash objective, selector CE, and optional MoE balance."""
     if selector_miss_policy not in {"replace", "strict"}:
         raise ValueError(
             f"Unknown selector miss policy: {selector_miss_policy!r}; "
@@ -281,6 +287,16 @@ def compute_metrics(
         selector_valid_mask,
     )
     loss = unary_loss + selector_loss_alpha * selector.loss
+    if correction.moe_routing:
+        moe_balance = compute_moe_load_balancing_loss(
+            correction.moe_routing,
+            loss_mask,
+            block_size,
+        )
+        moe_loss_sum = moe_balance * unary.token_count.to(torch.float32)
+        loss = loss + moe_aux_loss_alpha * moe_loss_sum
+        metrics["moe_aux_loss_sum"] = moe_loss_sum.detach()
+        metrics["moe_aux_loss_total"] = unary.token_count.clone()
 
     metrics["unary_loss_sum"] = unary.loss.detach()
     metrics["unary_loss_total"] = unary.token_count

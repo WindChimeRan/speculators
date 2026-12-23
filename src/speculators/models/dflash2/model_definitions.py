@@ -25,23 +25,36 @@ DFlash2 architecture adapted from:
 https://github.com/z-lab/dflash/blob/07ebd93db9f472af339b644bb70221ad8428328a/dflash/model.py
 """
 
+from collections.abc import Sequence
+from copy import deepcopy
+from typing import cast
+
 import torch
 from torch import nn
+from torch.nn import functional
 from transformers.cache_utils import Cache
 from transformers.models.qwen3.modeling_qwen3 import (
     FlashAttentionKwargs,
     Qwen3Config,
+    Qwen3MLP,
 )
 from typing_extensions import Unpack
 
 from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
 
 __all__ = [
+    "BlockRoutedMoEMLP",
     "CandidateSelector",
     "GroupedDynamicCausalConv",
+    "MoERoutingStats",
     "Qwen3DFlash2DecoderLayer",
+    "compute_moe_load_balancing_loss",
     "grouped_dynamic_conv",
 ]
+
+# Per Block-MoE layer: router probabilities [num_blocks, num_experts] (float32)
+# and the chosen expert ids [num_blocks, top_k].
+MoERoutingStats = tuple[torch.Tensor, torch.Tensor]
 
 
 def grouped_dynamic_conv(
@@ -172,8 +185,105 @@ class GroupedDynamicCausalConv(nn.Module):
         )
 
 
+class BlockRoutedMoEMLP(nn.Module):
+    """SwiGLU mixture of experts routed once per draft block.
+
+    The router reads each block's slot 0 (the anchor), so all ``block_size`` slots
+    of a block use the same ``top_k`` experts. A serving kernel then reads at most
+    ``top_k`` experts per request rather than up to ``block_size * top_k``.
+    """
+
+    def __init__(
+        self,
+        config: Qwen3Config,
+        *,
+        block_size: int,
+        num_experts: int,
+        top_k: int,
+        expert_intermediate_size: int,
+        shared_intermediate_size: int = 0,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.block_size = block_size
+        self.top_k = top_k
+        self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
+        expert_config = deepcopy(config)
+        expert_config.intermediate_size = expert_intermediate_size
+        self.experts = nn.ModuleList(
+            [Qwen3MLP(expert_config) for _ in range(num_experts)]
+        )
+        self.shared_expert: Qwen3MLP | None = None
+        if shared_intermediate_size > 0:
+            shared_config = deepcopy(config)
+            shared_config.intermediate_size = shared_intermediate_size
+            self.shared_expert = Qwen3MLP(shared_config)
+
+    def forward(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, MoERoutingStats]:
+        blocks = hidden_states.reshape(-1, self.block_size, self.hidden_size)
+        router_probs = torch.softmax(
+            self.router(blocks[:, 0]), dim=-1, dtype=torch.float32
+        )
+        topk_probs, topk_ids = router_probs.topk(self.top_k, dim=-1)
+        # With top_k == 1, keep the raw probability (as Switch Transformer does) so
+        # the task loss still trains the router; renormalizing would make it 1.
+        topk_weights = (
+            topk_probs
+            if self.top_k == 1
+            else topk_probs / topk_probs.sum(dim=-1, keepdim=True)
+        )
+        expert_weights = torch.zeros_like(router_probs).scatter_(
+            1, topk_ids, topk_weights
+        )
+
+        # Training runs every expert densely and zeroes the unselected ones.
+        output = torch.zeros_like(blocks)
+        for expert_idx, module in enumerate(self.experts):
+            expert = cast("Qwen3MLP", module)
+            weight = expert_weights[:, expert_idx, None, None].to(blocks.dtype)
+            # Weighting before down_proj keeps [blocks, Q, I_e] for backward, not
+            # [blocks, Q, D] per expert.
+            inter = expert.act_fn(expert.gate_proj(blocks)) * expert.up_proj(blocks)
+            output = output + expert.down_proj(inter * weight)
+        if self.shared_expert is not None:
+            output = output + self.shared_expert(blocks)
+        return output.reshape_as(hidden_states), (router_probs, topk_ids)
+
+
+def compute_moe_load_balancing_loss(
+    moe_routing: Sequence[MoERoutingStats],
+    loss_mask: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Switch Transformer load-balancing loss, averaged over Block-MoE layers.
+
+    Per layer: ``num_experts * sum_i(f_i * P_i)``, where ``f_i`` is the fraction of
+    expert picks and ``P_i`` the mean router probability for expert ``i``, both over
+    blocks with at least one supervised position. Balanced routing gives 1.
+    """
+    if not moe_routing:
+        return loss_mask.new_zeros((), dtype=torch.float32)
+    valid = loss_mask.reshape(-1, block_size).gt(0).any(dim=-1).float()
+    # Clamped instead of branching on zero, to avoid a device sync.
+    num_valid = valid.sum().clamp_min(1.0)
+
+    total = valid.new_zeros(())
+    for router_probs, topk_ids in moe_routing:
+        num_experts, top_k = router_probs.shape[-1], topk_ids.shape[-1]
+        picks = functional.one_hot(topk_ids, num_experts).float().sum(dim=1)
+        pick_frac = (picks * valid[:, None]).sum(dim=0) / (num_valid * top_k)
+        mean_prob = (router_probs * valid[:, None]).sum(dim=0) / num_valid
+        total = total + num_experts * (pick_frac * mean_prob).sum()
+    return total / len(moe_routing)
+
+
 class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
-    """DFlash decoder layer with local convolution around attention and MLP."""
+    """DFlash decoder layer with local convolution around attention and MLP.
+
+    With ``moe_num_experts > 0`` the MLP is a :class:`BlockRoutedMoEMLP`.
+    """
 
     def __init__(
         self,
@@ -183,8 +293,21 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         block_size: int,
         conv_kernel_size: int,
         conv_group_size: int,
+        moe_num_experts: int = 0,
+        moe_top_k: int = 2,
+        moe_expert_intermediate_size: int = 0,
+        moe_shared_intermediate_size: int = 0,
     ) -> None:
         super().__init__(config=config, layer_idx=layer_idx)
+        if moe_num_experts > 0:
+            self.mlp = BlockRoutedMoEMLP(  # type: ignore[assignment]
+                config,
+                block_size=block_size,
+                num_experts=moe_num_experts,
+                top_k=moe_top_k,
+                expert_intermediate_size=moe_expert_intermediate_size,
+                shared_intermediate_size=moe_shared_intermediate_size,
+            )
         conv_kwargs = {
             "block_size": block_size,
             "kernel_size": conv_kernel_size,
@@ -200,7 +323,7 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         self.attention_conv.reset_parameters()
         self.mlp_conv.reset_parameters()
 
-    def forward(
+    def forward(  # type: ignore[override]
         self,
         target_hidden: torch.Tensor | None = None,
         hidden_states: torch.Tensor | None = None,
@@ -211,8 +334,11 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         use_cache: bool | None = False,
         cache_position: torch.LongTensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        return_routing: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, MoERoutingStats | None]:
+        """Run the layer; ``return_routing`` also returns the Block-MoE routing."""
         assert hidden_states is not None  # noqa: S101
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -235,9 +361,14 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states, output_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        routing: MoERoutingStats | None = None
+        if isinstance(self.mlp, BlockRoutedMoEMLP):
+            hidden_states, routing = self.mlp(hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
         hidden_states = self.mlp_conv.finish(hidden_states, output_kernel)
-        return residual + hidden_states
+        output = residual + hidden_states
+        return (output, routing) if return_routing else output
 
 
 class CandidateSelector(nn.Module):
